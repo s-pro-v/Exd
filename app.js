@@ -53,7 +53,7 @@ class CustomModal {
         // Create modal
         const modal = document.createElement('div');
         modal.className = 'modal';
-        if (width === '600px' || customClass.popup === 'qr-modal-popup') {
+        if (width === '600px' || customClass.popup === 'qr-modal-popup' || customClass.popup === 'qr-mobile-popup') {
             modal.classList.add('large');
         }
         if (width) {
@@ -267,11 +267,107 @@ let allBoxTrucks = [];
 let currentSort = { table: null, key: null, direction: 'asc' };
 
 // --- Helper Functions ---
+/** Parsuje pole „Time in Yard” do liczby godzin (float). Obsługuje m.in. 12, 12.5, "4h 30m", "2 dni 4h", 12:30 (jako czas trwania). */
 const parseHours = (timeStr) => {
-    if (typeof timeStr !== 'string') return 0;
-    const match = timeStr.match(/(\d+)/);
-    return match ? parseInt(match[1], 10) : 0;
+    if (timeStr == null || timeStr === '') return 0;
+    if (typeof timeStr === 'number') return Number.isFinite(timeStr) ? timeStr : 0;
+    const s = String(timeStr).trim().toLowerCase();
+    if (!s) return 0;
+
+    const colon = s.match(/^(\d+)\s*:\s*(\d{1,2})$/);
+    if (colon) {
+        const hh = parseInt(colon[1], 10);
+        const mm = parseInt(colon[2], 10);
+        if (mm >= 60) return parseFloat(`${colon[1]}.${colon[2]}`.replace(',', '.')) || 0;
+        return hh + mm / 60;
+    }
+
+    let total = 0;
+    let rest = s;
+
+    const dayMatch = rest.match(/(\d+(?:[.,]\d+)?)\s*(?:d|days?|day|dni)\b/);
+    if (dayMatch) {
+        total += parseFloat(dayMatch[1].replace(',', '.')) * 24;
+        rest = rest.replace(dayMatch[0], ' ');
+    }
+
+    const hUnit = rest.match(/(\d+(?:[.,]\d+)?)\s*(?:h(?:r|rs)?|hours?|godz\.?)\b/);
+    if (hUnit) {
+        total += parseFloat(hUnit[1].replace(',', '.'));
+        rest = rest.replace(hUnit[0], ' ');
+    }
+
+    const mUnit = rest.match(/(\d+)\s*(?:m|min|minutes?|mins?)\b/);
+    if (mUnit) {
+        total += parseInt(mUnit[1], 10) / 60;
+        return total;
+    }
+
+    if (hUnit) return total;
+
+    const mOnly = s.match(/^(\d+)\s*(?:m|min|minutes?|mins?)\b$/);
+    if (mOnly) return parseInt(mOnly[1], 10) / 60;
+
+    const plain = s.match(/(\d+(?:[.,]\d+)?)/);
+    return plain ? parseFloat(plain[1].replace(',', '.')) : 0;
 };
+
+/** Segmenty czasu na placu (dni można wyróżnić kolorem w komórce). */
+function getTimeInYardSegments(hours) {
+    const lang = localStorage.getItem('language') || 'en';
+    if (!Number.isFinite(hours) || hours < 0) return { kind: 'dash' };
+    const totalMin = Math.round(hours * 60);
+    if (totalMin === 0) return { kind: 'zero', lang };
+
+    const days = Math.floor(totalMin / (24 * 60));
+    let rem = totalMin - days * 24 * 60;
+    const hh = Math.floor(rem / 60);
+    const m = rem % 60;
+
+    const segments = [];
+    if (days > 0) segments.push({ isDays: true, text: lang === 'pl' ? `${days} d` : `${days}d` });
+    if (hh > 0) segments.push({ isDays: false, text: lang === 'pl' ? `${hh} h` : `${hh}h` });
+    if (m > 0) segments.push({ isDays: false, text: lang === 'pl' ? `${m} min` : `${m}m` });
+    return { kind: 'segments', segments };
+}
+
+/** Czytelny zapis czasu na placu (d / h / min) wg języka interfejsu. */
+function formatTimeInYardDisplay(hours) {
+    const seg = getTimeInYardSegments(hours);
+    if (seg.kind === 'dash') return '—';
+    if (seg.kind === 'zero') return seg.lang === 'pl' ? '0 h' : '0 h';
+    return seg.segments.map(s => s.text).join(' - ');
+}
+
+function getVehicleYardHours(vehicle) {
+    const raw = vehicle['Time in Yard'] != null ? String(vehicle['Time in Yard']).trim() : '';
+    if (typeof vehicle.TimeInYardHours === 'number' && Number.isFinite(vehicle.TimeInYardHours)) {
+        return vehicle.TimeInYardHours;
+    }
+    return parseHours(raw);
+}
+
+function vehicleHasDaysInYard(vehicle) {
+    const seg = getTimeInYardSegments(getVehicleYardHours(vehicle));
+    return seg.kind === 'segments' && seg.segments.some(s => s.isDays);
+}
+
+function countFleetUnitsWithDaysInYard() {
+    return [...allTractors, ...allBoxTrucks].filter(vehicleHasDaysInYard).length;
+}
+
+/** Suma w podsumowaniu: pełna flota minus pojazdy z czasem na placu liczonym w dniach (≥ 1 d). */
+function fleetTotalExcludingDaysUnits() {
+    const full = allTractors.length + allBoxTrucks.length;
+    return Math.max(0, full - countFleetUnitsWithDaysInYard());
+}
+
+function fleetTotalSummaryTitleHint() {
+    const lang = localStorage.getItem('language') || 'en';
+    return lang === 'pl'
+        ? 'Liczba bez pojazdów z czasem na placu w dniach (≥ 1 d)'
+        : 'Count excludes vehicles with yard time in days (≥ 1 d)';
+}
 
 // --- Local Storage Management ---
 function saveDataLocally() {
@@ -290,6 +386,9 @@ function loadSavedData() {
             const data = JSON.parse(savedData);
             allTractors = data.tractorRows || [];
             allBoxTrucks = data.boxTruckRows || [];
+            [...allTractors, ...allBoxTrucks].forEach((v) => {
+                v.TimeInYardHours = parseHours(v['Time in Yard']);
+            });
             renderTables();
             // Usuń migotanie jeśli są dane
             if (allTractors.length > 0 || allBoxTrucks.length > 0) {
@@ -327,11 +426,33 @@ function renderTables(filteredTractors, filteredBoxTrucks) {
 
 function createTableRow(row) {
     const tr = document.createElement('tr');
+    const lang = localStorage.getItem('language') || 'en';
+
+    const rawTimeStr = row['Time in Yard'] != null ? String(row['Time in Yard']).trim() : '';
+    const yardHours = typeof row.TimeInYardHours === 'number' && Number.isFinite(row.TimeInYardHours)
+        ? row.TimeInYardHours
+        : parseHours(rawTimeStr);
+    row.TimeInYardHours = yardHours;
+    if (vehicleHasDaysInYard(row)) {
+        tr.classList.add('row-has-days-in-yard');
+    }
+
     ['Location', 'Type', 'Time in Yard', 'Vehicle ID', 'Notes'].forEach((key, index) => {
         const td = document.createElement('td');
         const value = row[key] || '';
-        td.textContent = value;
-        td.title = value;
+
+        if (key === 'Time in Yard') {
+            td.textContent = formatTimeInYardDisplay(yardHours);
+            const dec = yardHours.toFixed(2);
+            const plain = formatTimeInYardDisplay(yardHours);
+            td.title = rawTimeStr
+                ? (lang === 'pl' ? `${rawTimeStr} (${dec.replace('.', ',')} h)` : `${rawTimeStr} (${dec} h)`)
+                : plain;
+            td.classList.add('cell-time-in-yard');
+        } else {
+            td.textContent = value;
+            td.title = value;
+        }
 
         // Add color coding for vehicle type column
         if (key === 'Type') {
@@ -358,12 +479,17 @@ function createTableRow(row) {
 
 function updateCounts(tractorCount, boxTruckCount) {
     const totalCount = allTractors.length + allBoxTrucks.length;
+    const summaryTotal = fleetTotalExcludingDaysUnits();
     const visibleCount = tractorCount + boxTruckCount;
 
     // Update summary cards
     document.getElementById('tractorCount').textContent = allTractors.length;
     document.getElementById('boxTruckCount').textContent = allBoxTrucks.length;
-    document.getElementById('totalCount').textContent = totalCount;
+    document.getElementById('fleetAllCount').textContent = totalCount;
+    document.getElementById('fleetDaysCount').textContent = countFleetUnitsWithDaysInYard();
+    const totalCountEl = document.getElementById('totalCount');
+    totalCountEl.textContent = summaryTotal;
+    totalCountEl.title = fleetTotalSummaryTitleHint();
 
     // Update visible count in header (unified view)
     document.getElementById('visibleRowsDisplay').textContent = visibleCount;
@@ -389,6 +515,7 @@ function updateCounts(tractorCount, boxTruckCount) {
         printBtn.classList.add('primary');
         pdfBtn.classList.remove('primary');
         pdfBtn.classList.add('success');
+        qrBtn.classList.add('highlight');
     }
 
     // Show/hide placeholder text for unified view
@@ -508,7 +635,7 @@ function handleCSV(file, t) {
                 printBtn.classList.add('primary');
                 pdfBtn.classList.remove('primary');
                 pdfBtn.classList.add('success');
-                qrBtn.classList.remove('highlight');
+                qrBtn.classList.add('highlight');
 
                 setTimeout(() => {
                     Swal.show({
@@ -579,9 +706,10 @@ function handleSort(e) {
     allBoxTrucks.length = 0;
 
     allVehicles.forEach(vehicle => {
-        if (vehicle.Type === 'Tractor') {
+        const type = (vehicle.Type || '').toLowerCase();
+        if (type === 'tractor') {
             allTractors.push(vehicle);
-        } else if (vehicle.Type === 'Box Truck') {
+        } else if (type === 'box truck') {
             allBoxTrucks.push(vehicle);
         }
     });
@@ -638,7 +766,8 @@ document.addEventListener('DOMContentLoaded', function () {
             features: 'Funkcje Systemu', featuresItems: ['Szybkie wczytywanie CSV.', 'Drukowanie do PDF.', 'Bezpieczeństwo: dane przetwarzane lokalnie.'],
             qrInfo: 'Kody QR', qrInfoItems: ['Generuj <strong>kody QR</strong> z przejrzyście sformatowaną listą pojazdów.', 'Kody QR zawierają <strong>czytelnie ułożone dane</strong>: lokalizację, typ, czas na placu i ID.', 'Idealny do <strong>łatwego odczytu</strong> na urządzeniach mobilnych.', 'Tekst jest <strong>strukturyzowany</strong> z separatorami dla lepszej czytelności.'],
             systemVersion: 'System Zarządzania Pojazdami v3.1', gotIt: 'Rozumiem!', ok: 'OK', cancel: 'Anuluj', yes: 'Tak, wyczyść!',
-            actionsHeader: 'Akcje', summaryHeader: 'Podsumowanie Floty', tractorsSummary: 'Ciągniki', boxtrucksSummary: 'Dostawcze', totalSummary: 'Suma',
+            actionsHeader: 'Akcje', summaryHeader: 'Podsumowanie Floty', tractorsSummary: 'Ciągniki', boxtrucksSummary: 'Dostawcze',
+            fleetAllUnits: 'Wszystkie jednostki', fleetYardDays: 'Na placu w dniach (≥1 d)', totalSummary: 'Suma (bez dni)',
             placeholderTractors: 'Wczytaj plik CSV, aby zobaczyć dane o ciągnikach.', placeholderBoxTrucks: 'Wczytaj plik CSV, aby zobaczyć dane o samochodach dostawczych.',
             allVehicles: 'Wszystkie Pojazdy', placeholderAllVehicles: 'Wczytaj plik CSV, aby zobaczyć dane o pojazdach.',
             printDate: 'Data wydruku', savePdf: 'Zapisz PDF',
@@ -646,6 +775,13 @@ document.addEventListener('DOMContentLoaded', function () {
             qrMobileTitle: '📱 Generator Kodów QR', qrMobileSubtitle: 'Wybierz typ kodu QR zoptymalizowany dla urządzeń mobilnych',
             qrCompactTitle: 'Lista Kompletna', qrCompactDesc: 'Wszystkie {count} pojazdów z tabeli<br><small>Czytelny format mobilny</small>',
             qrMobileOptimized: '📱 <strong>Zoptymalizowane dla Mobile:</strong> Wszystkie kody QR używają wysokiego kontrastu i optymalnego rozmiaru dla kamer smartfonów<br>🔍 <strong>Inteligentne Skanowanie:</strong> Korekcja błędów zapewnia niezawodne odczytywanie nawet przy słabym oświetleniu',
+            qrGenerating: 'Generowanie kodu QR...', qrGeneratingText: 'Przygotowywanie zoptymalizowanego kodu QR',
+            qrListTitle: 'Lista pojazdow (QR)', qrScanTips: 'Wskazowki skanowania',
+            qrTipDistance: 'Trzymaj telefon 15-30 cm od kodu QR', qrTipLight: 'Zapewnij dobre oswietlenie',
+            qrTipApp: 'Uzyj aparatu lub dowolnej aplikacji do QR', qrTipCorrection: 'Korekcja bledow poziom M — wieksza pojemnosc danych',
+            qrFailed: 'Blad generowania QR', qrFailedData: 'Kod QR nie powstal, ale dane sa ponizej:',
+            qrTruncated: ({ n }) => `(${n} pojazdow pominietych — limit pojemnosci QR)`,
+            qrClose: 'Zamknij',
         },
         en: {
             commandCenterTitle: 'Vehicle Command Center', noFileSelected: 'No file selected',
@@ -670,7 +806,8 @@ document.addEventListener('DOMContentLoaded', function () {
             features: 'System Features', featuresItems: ['Fast CSV loading.', 'PDF printing.', 'Secure: data is processed locally.'],
             qrInfo: 'QR Codes', qrInfoItems: ['Generate <strong>QR codes</strong> with clearly formatted vehicle list.', 'QR codes contain <strong>well-structured data</strong>: location, type, time in yard, and ID.', 'Perfect for <strong>easy reading</strong> on mobile devices.', 'Text is <strong>organized</strong> with separators for better readability.'],
             systemVersion: 'Vehicle Management System v3.1', gotIt: 'Got it!', ok: 'OK', cancel: 'Cancel', yes: 'Yes, reset it!',
-            actionsHeader: 'Actions', summaryHeader: 'Fleet Summary', tractorsSummary: 'Tractors', boxtrucksSummary: 'Box Trucks', totalSummary: 'Total Fleet',
+            actionsHeader: 'Actions', summaryHeader: 'Fleet Summary', tractorsSummary: 'Tractors', boxtrucksSummary: 'Box Trucks',
+            fleetAllUnits: 'All units', fleetYardDays: 'In yard ≥ 1 d', totalSummary: 'Total (excl. days)',
             placeholderTractors: 'Upload a CSV file to see tractor data.', placeholderBoxTrucks: 'Upload a CSV file to see box truck data.',
             allVehicles: 'All Vehicles', placeholderAllVehicles: 'Upload a CSV file to see vehicle data.',
             printDate: 'Print date', savePdf: 'Save as PDF',
@@ -678,6 +815,13 @@ document.addEventListener('DOMContentLoaded', function () {
             qrMobileTitle: '📱 QR Code Generator', qrMobileSubtitle: 'Choose QR code type optimized for mobile devices',
             qrCompactTitle: 'Complete List', qrCompactDesc: 'All {count} vehicles from table<br><small>Mobile-friendly format</small>',
             qrMobileOptimized: '📱 <strong>Mobile Optimized:</strong> All QR codes use high contrast and optimal size for smartphone cameras<br>🔍 <strong>Smart Scanning:</strong> Error correction ensures reliable reading even in poor lighting',
+            qrGenerating: 'Generating QR code...', qrGeneratingText: 'Creating optimized QR code',
+            qrListTitle: 'Vehicle list (QR)', qrScanTips: 'Scanning tips',
+            qrTipDistance: 'Hold phone 6-12 inches from the QR code', qrTipLight: 'Ensure good lighting',
+            qrTipApp: 'Use camera or any QR scanner app', qrTipCorrection: 'Error correction level M — better data capacity',
+            qrFailed: 'QR generation failed', qrFailedData: 'QR could not be created; data is shown below:',
+            qrTruncated: ({ n }) => `(${n} vehicles omitted — QR capacity limit)`,
+            qrClose: 'Close',
         }
     };
 
@@ -713,6 +857,7 @@ document.addEventListener('DOMContentLoaded', function () {
         currentLanguage = currentLanguage === 'pl' ? 'en' : 'pl';
         localStorage.setItem('language', currentLanguage);
         translateUI();
+        renderTables();
     });
 
     const uploadSection = document.getElementById('upload-section');
@@ -1278,7 +1423,7 @@ function printTable(t) {
         <body>
             <div class="print-header">
                 <h1 class="print-title">Vehicle Report</h1>
-                <h2 class="print-subtitle">${t('allVehicles')} - Total: ${totalCount}</h2>
+                <h2 class="print-subtitle">${t('allVehicles')} - Total: ${fleetTotalExcludingDaysUnits()}</h2>
             </div>
             
             <table>
@@ -1308,8 +1453,16 @@ function printTable(t) {
                     <span class="summary-number">${allBoxTrucks.length}</span>
                 </div>
                 <div class="summary-item">
+                    <span class="summary-label">${t('fleetAllUnits')}</span>
+                    <span class="summary-number">${allTractors.length + allBoxTrucks.length}</span>
+                </div>
+                <div class="summary-item">
+                    <span class="summary-label">${t('fleetYardDays')}</span>
+                    <span class="summary-number">${countFleetUnitsWithDaysInYard()}</span>
+                </div>
+                <div class="summary-item">
                     <span class="summary-label">${t('totalSummary')}</span>
-                    <span class="summary-number summary-total">${allTractors.length + allBoxTrucks.length}</span>
+                    <span class="summary-number summary-total">${fleetTotalExcludingDaysUnits()}</span>
                 </div>
             </div>
             
@@ -1392,8 +1545,16 @@ function quickPrintTable(t) {
                             <div class="print-summary-number">${allBoxTrucks.length}</div>
                         </div>
                         <div class="print-summary-item">
+                            <div class="print-summary-label">${t('fleetAllUnits')}</div>
+                            <div class="print-summary-number">${allTractors.length + allBoxTrucks.length}</div>
+                        </div>
+                        <div class="print-summary-item">
+                            <div class="print-summary-label">${t('fleetYardDays')}</div>
+                            <div class="print-summary-number">${countFleetUnitsWithDaysInYard()}</div>
+                        </div>
+                        <div class="print-summary-item">
                             <div class="print-summary-label">${t('totalSummary')}</div>
-                            <div class="print-summary-number print-summary-total">${allTractors.length + allBoxTrucks.length}</div>
+                            <div class="print-summary-number print-summary-total">${fleetTotalExcludingDaysUnits()}</div>
                         </div>
                     </div>
                     <p class="print-date">
@@ -1461,16 +1622,24 @@ function savePdfTable(t) {
                     <h3><i class="bi bi-bar-chart"></i> ${t('summaryHeader')}</h3>
                     <div class="print-summary-grid">
                         <div class="print-summary-item">
-                            <strong><i class="bi bi-truck"></i> ${t('tractorVehicles')}</strong><br>
+                            <strong><i class="bi bi-truck"></i> ${t('tractorsSummary')}</strong><br>
                             <span class="print-summary-number">${allTractors.length}</span>
                         </div>
                         <div class="print-summary-item">
-                            <strong><i class="bi bi-truck-front"></i> ${t('boxTruckVehicles')}</strong><br>
+                            <strong><i class="bi bi-truck-front"></i> ${t('boxtrucksSummary')}</strong><br>
                             <span class="print-summary-number">${allBoxTrucks.length}</span>
                         </div>
                         <div class="print-summary-item">
+                            <strong><i class="bi bi-collection"></i> ${t('fleetAllUnits')}</strong><br>
+                            <span class="print-summary-number">${allTractors.length + allBoxTrucks.length}</span>
+                        </div>
+                        <div class="print-summary-item">
+                            <strong><i class="bi bi-calendar-day"></i> ${t('fleetYardDays')}</strong><br>
+                            <span class="print-summary-number">${countFleetUnitsWithDaysInYard()}</span>
+                        </div>
+                        <div class="print-summary-item">
                             <strong><i class="bi bi-graph-up"></i> ${t('totalSummary')}</strong><br>
-                            <span class="print-summary-number print-summary-total">${allTractors.length + allBoxTrucks.length}</span>
+                            <span class="print-summary-number print-summary-total">${fleetTotalExcludingDaysUnits()}</span>
                         </div>
                     </div>
                     <p class="print-date">
@@ -1488,6 +1657,131 @@ function savePdfTable(t) {
     }, 1000);
 }
 
+/** Tylko ASCII — wieksza pojemnosc kodu QR (bez trybu bajtowego UTF-8). */
+function toQrAscii(str) {
+    return String(str ?? '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^\x20-\x7E]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+function escapeHtml(str) {
+    return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+function formatQrVehicleLine(vehicle, index) {
+    const kind = (vehicle.Type || '').toLowerCase() === 'tractor' ? 'T' : 'B';
+    const loc = toQrAscii(vehicle.Location || '-').slice(0, 14);
+    const id = toQrAscii(vehicle['Vehicle ID'] || '-').slice(0, 12);
+    const time = toQrAscii(formatTimeInYardDisplay(getVehicleYardHours(vehicle))).slice(0, 14);
+    const note = toQrAscii(vehicle.Notes || '');
+    const notePart = note && note !== 'N/A' ? `|${note.slice(0, 16)}` : '';
+    return `${index + 1}|${kind}|${loc}|${id}|${time}${notePart}`;
+}
+
+function buildQrPayload(allVehicles) {
+    const lang = localStorage.getItem('language') || 'en';
+    const now = new Date();
+    const dateStr = `${now.getDate().toString().padStart(2, '0')}.${(now.getMonth() + 1).toString().padStart(2, '0')}.${now.getFullYear()}`;
+    const timeStr = `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`;
+    const maxChars = 1100;
+
+    const header = lang === 'pl'
+        ? [
+            `VMS ${dateStr} ${timeStr}`,
+            `Suma(bez dni): ${fleetTotalExcludingDaysUnits()} | Wszystkie: ${allVehicles.length} | Dni: ${countFleetUnitsWithDaysInYard()}`,
+            `Ciag:${allTractors.length} Dost:${allBoxTrucks.length}`,
+            '---'
+        ].join('\n')
+        : [
+            `VMS ${dateStr} ${timeStr}`,
+            `Total(excl days): ${fleetTotalExcludingDaysUnits()} | All: ${allVehicles.length} | Days: ${countFleetUnitsWithDaysInYard()}`,
+            `Tr:${allTractors.length} Box:${allBoxTrucks.length}`,
+            '---'
+        ].join('\n');
+
+    const footer = '\n---\nVMS v3.1';
+    const lines = allVehicles.map((v, i) => formatQrVehicleLine(v, i));
+    let included = lines.length;
+    let body = lines.join('\n');
+    let text = header + '\n' + body + footer;
+
+    while (text.length > maxChars && included > 0) {
+        included -= 1;
+        body = lines.slice(0, included).join('\n');
+        const omitted = allVehicles.length - included;
+        const omitLine = lang === 'pl'
+            ? `...+${omitted} wiecej (limit QR)`
+            : `...+${omitted} more (QR limit)`;
+        text = header + '\n' + body + '\n' + omitLine + footer;
+    }
+
+    return {
+        text,
+        truncated: included < allVehicles.length,
+        omitted: allVehicles.length - included
+    };
+}
+
+function renderQrCanvas(qrText, pixelSize, errorLevel) {
+    const size = Math.max(128, Math.min(1024, Math.round(pixelSize)));
+    const tempCanvas = document.createElement('canvas');
+    const qr = new QRious({
+        element: tempCanvas,
+        value: qrText,
+        size,
+        background: '#ffffff',
+        backgroundAlpha: 1,
+        foreground: '#000000',
+        foregroundAlpha: 1,
+        level: errorLevel,
+        padding: Math.max(8, Math.round(size * 0.04)),
+        mime: 'image/png'
+    });
+    void qr;
+    const dataUrl = tempCanvas.toDataURL('image/png');
+    if (!dataUrl || dataUrl.length < 100) {
+        throw new Error('Invalid QR image data');
+    }
+    return dataUrl;
+}
+
+/** Rozmiar renderowania QR = rozmiar CSS .qr-code-image × DPR (ostro na ekranach Retina). */
+function getQrRenderPixelSize(imgEl) {
+    const rect = imgEl.getBoundingClientRect();
+    let displayPx = Math.floor(rect.width);
+    if (displayPx < 16) {
+        const styles = getComputedStyle(imgEl);
+        const cssSize = parseFloat(styles.width);
+        displayPx = Number.isFinite(cssSize) ? Math.floor(cssSize) : 0;
+    }
+    if (displayPx < 16) {
+        displayPx = window.innerWidth <= 768 ? Math.min(352, window.innerWidth * 0.88) : 448;
+    }
+    displayPx = Math.max(200, Math.min(560, displayPx));
+    const dpr = window.devicePixelRatio || 1;
+    return Math.max(128, Math.min(1024, Math.round(displayPx * dpr)));
+}
+
+function paintQrIntoImage(imgEl, qrText) {
+    const renderPx = getQrRenderPixelSize(imgEl);
+    let dataUrl;
+    try {
+        dataUrl = renderQrCanvas(qrText, renderPx, 'M');
+    } catch {
+        dataUrl = renderQrCanvas(qrText, renderPx, 'L');
+    }
+    imgEl.src = dataUrl;
+    imgEl.classList.remove('qr-code-image--loading');
+    return dataUrl;
+}
+
 function generateQRCode(t) {
     const allVehicles = [...allTractors, ...allBoxTrucks];
 
@@ -1501,137 +1795,97 @@ function generateQRCode(t) {
         return;
     }
 
-    // Directly generate compact list QR (removed selection modal)
-    generateMobileQR(t, 'compact', allVehicles);
+    generateMobileQR(t, allVehicles);
 }
 
-function generateMobileQR(t, type, allVehicles) {
-    const date = new Date();
-    const dateStr = `${date.getDate().toString().padStart(2, '0')}.${(date.getMonth() + 1).toString().padStart(2, '0')}.${date.getFullYear()}`;
-    const timeStr = `${date.getHours().toString().padStart(2, '0')}:${date.getMinutes().toString().padStart(2, '0')}`;
+function generateMobileQR(t, allVehicles) {
+    const { text: qrText, truncated, omitted } = buildQrPayload(allVehicles);
+    const qrTitle = `<i class="bi bi-qr-code"></i> ${t('qrListTitle')}`;
+    const isMobile = window.innerWidth <= 768;
+    const truncatedNote = truncated
+        ? `<p class="qr-truncated-note">${escapeHtml(t('qrTruncated', { n: omitted }))}</p>`
+        : '';
 
-    let qrText = '';
-    let qrTitle = '';
-    let qrSize = 600;  // Zwiększony rozmiar dla lepszej czytelności
-    let errorLevel = 'H';  // Wysoki poziom korekcji błędów
-
-    if (type === 'compact') {
-        // Complete vehicle list from table - mobile optimized
-        const vehiclesToShow = allVehicles; // Cała lista z tabeli
-
-        qrTitle = 'Vehicle List (Mobile)';
-        qrTitle = '<i class="bi bi-clipboard-check"></i> Vehicle List (Mobile)';
-        // Bardzo prosty, czytelny format dla mobile
-        qrText = `POJAZDY ${dateStr.slice(-5)}\n`; // Tylko dzień.miesiąc
-        qrText += `Razem: ${allVehicles.length}\n`;
-        qrText += `Ciagniki: ${allTractors.length}, Dostawcze: ${allBoxTrucks.length}\n`;
-        qrText += `\n`; // Pusta linia dla czytelności
-
-        vehiclesToShow.forEach((vehicle, index) => {
-            const type = vehicle.Type === 'Tractor' ? 'CIAGNIK' : 'DOSTAWCZY';
-            const loc = (vehicle.Location || 'Brak').substring(0, 12);
-            const id = (vehicle['Vehicle ID'] || '').substring(0, 10);
-            const notes = (vehicle.Notes || '').substring(0, 20);
-
-            // Format czytelny na mobile
-            qrText += `${index + 1}. ${type}\n`;
-            qrText += `   Lokalizacja: ${loc}\n`;
-
-            if (id.trim()) {
-                qrText += `   ID: ${id}\n`;
-            }
-
-            if (notes && notes.trim() !== '' && notes !== 'N/A') {
-                qrText += `   Uwagi: ${notes}\n`;
-            }
-
-            qrText += `\n`; // Pusta linia między pojazdami
-        });
-
-        qrText += `\nWygenerowano: ${timeStr}`;
-        qrText += `\nSystem Zarzadzania Pojazdami v3.1`;
-    }
-
-    // Show loading modal
     Swal.show({
-        title: '⚡ Generating Mobile QR...',
-        text: 'Creating optimized QR code for mobile devices',
+        title: t('qrGenerating'),
+        text: t('qrGeneratingText'),
         icon: 'info',
         allowOutsideClick: false,
         allowEscapeKey: false,
         showConfirmButton: false,
-        didOpen: () => {
-            Swal.showLoading();
-        }
+        didOpen: () => { Swal.showLoading(); }
     });
 
-    // Generate QR code
     setTimeout(() => {
         try {
             if (typeof QRious === 'undefined') {
                 throw new Error('QRious library not loaded');
             }
 
-            const tempCanvas = document.createElement('canvas');
-            tempCanvas.width = qrSize;
-            tempCanvas.height = qrSize;
-
-            const qr = new QRious({
-                element: tempCanvas,
-                value: qrText,
-                size: qrSize,
-                background: '#ffffff',
-                backgroundAlpha: 1.0,
-                foreground: '#000000',
-                foregroundAlpha: 1.0,
-                level: errorLevel,
-                padding: 40,  // Dodane białe marginesy
-                mime: 'image/png'
-            });
-
-            const qrDataUrl = tempCanvas.toDataURL('image/png');
-
-            if (!qrDataUrl || qrDataUrl.length < 100) {
-                throw new Error('QR code data URL is invalid');
-            }
-
-            // Mobile-optimized QR display
-            const isMobile = window.innerWidth <= 768;
-            const qrDisplaySize = isMobile ? '550px' : '650px';
-
             Swal.show({
                 title: qrTitle,
                 html: `
                     <div class="qr-modal-container">
-                        <!-- QR Code Container -->
-                        <img src="${qrDataUrl}" alt="QR Code" class="qr-code-image" style="width: ${qrDisplaySize}; height: ${qrDisplaySize};">
-                       
-                        <!-- Scanning Tips -->
+                        <img src="" alt="" class="qr-code-image qr-code-image--loading" decoding="async">
+                        ${truncatedNote}
                         <div class="qr-scanning-tips">
                             <div class="qr-tips-title">
-                                <i class="bi bi-clipboard-check"></i> Scanning Tips:
+                                <i class="bi bi-phone"></i> ${t('qrScanTips')}:
                             </div>
                             <div class="qr-tips-content">
-                                • Hold phone 6-12 inches from QR code<br>
-                                • Ensure good lighting for best results<br>
-                                • Use any QR scanner app or camera<br>
-                                • ${errorLevel === 'H' ? 'High error correction for damaged codes' : 'Optimized for fast scanning'}
+                                &bull; ${t('qrTipDistance')}<br>
+                                &bull; ${t('qrTipLight')}<br>
+                                &bull; ${t('qrTipApp')}<br>
+                                &bull; ${t('qrTipCorrection')}
                             </div>
                         </div>
+                        <button type="button" class="nav-btn success qr-download-btn" style="margin-top: 0.75rem; width: 100%;">
+                            <i class="bi bi-download"></i> PNG
+                        </button>
                     </div>
                 `,
                 showConfirmButton: true,
-                confirmButtonText: '<i class="bi bi-check-lg qr-close-button"></i> Close',
-                width: isMobile ? '95%' : '800px',
+                confirmButtonText: `<i class="bi bi-check-lg qr-close-button"></i> ${t('qrClose')}`,
+                width: isMobile ? '95%' : '720px',
                 position: 'center',
                 backdrop: true,
-                customClass: {
-                    popup: 'qr-mobile-popup'
-                },
+                customClass: { popup: 'qr-mobile-popup' },
                 replaceModal: true,
                 didOpen: () => {
-                    // Store current translation function for button access
-                    window.currentT = t;
+                    const overlay = Swal.currentModal;
+                    const img = overlay?.querySelector('.qr-code-image');
+                    const btn = overlay?.querySelector('.qr-download-btn');
+                    if (!img) return;
+
+                    const mountQr = () => {
+                        try {
+                            img.alt = 'QR Code';
+                            const dataUrl = paintQrIntoImage(img, qrText);
+                            if (btn) {
+                                btn.disabled = false;
+                                btn.addEventListener('click', () => downloadQR(dataUrl, 'fleet'));
+                            }
+                        } catch (err) {
+                            console.error('QR paint error:', err);
+                            Swal.close();
+                            Swal.show({
+                                title: t('qrFailed'),
+                                html: `
+                                    <div class="qr-error-container">
+                                        <p class="qr-error-message">${escapeHtml(t('qrFailedData'))}</p>
+                                        <pre class="qr-error-data">${escapeHtml(qrText)}</pre>
+                                        <p class="qr-error-details">${escapeHtml(err.message)}</p>
+                                    </div>
+                                `,
+                                width: isMobile ? '95%' : '550px',
+                                confirmButtonText: t('qrClose'),
+                                replaceModal: true
+                            });
+                        }
+                    };
+
+                    if (btn) btn.disabled = true;
+                    requestAnimationFrame(() => requestAnimationFrame(mountQr));
                 }
             });
 
@@ -1639,25 +1893,21 @@ function generateMobileQR(t, type, allVehicles) {
             console.error('QR Code generation error:', error);
 
             Swal.show({
-                title: '❌ QR Generation Failed',
+                title: t('qrFailed'),
                 html: `
                     <div class="qr-error-container">
                         <div class="qr-error-icon"><i class="bi bi-exclamation-triangle"></i></div>
-                        <p class="qr-error-message">
-                            QR code generation failed, but here's your vehicle data:
-                        </p>
-                        <div class="qr-error-data">${qrText}</div>
-                        <p class="qr-error-details">
-                            Error: ${error.message}
-                        </p>
+                        <p class="qr-error-message">${escapeHtml(t('qrFailedData'))}</p>
+                        <pre class="qr-error-data">${escapeHtml(qrText)}</pre>
+                        <p class="qr-error-details">${escapeHtml(error.message)}</p>
                     </div>
                 `,
                 width: isMobile ? '95%' : '550px',
-                confirmButtonText: 'Close',
+                confirmButtonText: t('qrClose'),
                 replaceModal: true
             });
         }
-    }, 300);
+    }, 150);
 }
 
 // Download QR function
@@ -1669,4 +1919,3 @@ function downloadQR(dataUrl, type) {
     link.click();
     document.body.removeChild(link);
 }
-
